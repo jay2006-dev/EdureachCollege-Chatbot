@@ -1,0 +1,64 @@
+name: Backend Health Check
+
+on:
+  schedule:
+    # Runs every 10 minutes (UTC)
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  health-check:
+    name: Ping Backend Health Endpoint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check backend /health endpoint
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BACKEND_URL}" ]; then
+            echo "::error::BACKEND_URL secret is not configured. Add it in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          CHECK_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          TARGET_URL="${BACKEND_URL%/}/health"
+
+          echo "Checking backend health at ${CHECK_TIME}..."
+
+          RESPONSE_BODY_FILE=$(mktemp)
+          trap 'rm -f "${RESPONSE_BODY_FILE}"' EXIT
+
+          HTTP_STATUS=$(curl \
+            --silent \
+            --show-error \
+            --location \
+            --max-redirs 5 \
+            --connect-timeout 15 \
+            --max-time 90 \
+            --output "${RESPONSE_BODY_FILE}" \
+            --write-out "%{http_code}" \
+            "${TARGET_URL}") || {
+              CURL_EXIT=$?
+              echo "::error::Health check failed at ${CHECK_TIME}: connection error or timeout (curl exit code ${CURL_EXIT})."
+              exit 1
+            }
+
+          echo "HTTP status: ${HTTP_STATUS}"
+
+          if [ "${HTTP_STATUS}" -ne 200 ]; then
+            echo "::error::Health check failed at ${CHECK_TIME}: expected HTTP 200, received HTTP ${HTTP_STATUS}."
+            cat "${RESPONSE_BODY_FILE}"
+            echo ""
+            exit 1
+          fi
+
+          echo "Health check passed at ${CHECK_TIME}: backend responded with HTTP 200."
+          cat "${RESPONSE_BODY_FILE}"
+          echo ""

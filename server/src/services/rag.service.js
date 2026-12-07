@@ -144,10 +144,59 @@ export const isGreeting = (value) =>
     normalizeText(value),
   );
 
+export const isAcknowledgment = (value) =>
+  /^(ok|okay|okay,?\s*done|done|got it|thanks|thank you|thank you so much|bye|goodbye|alright|cool|great)[\s!.?,]*$/i.test(
+    normalizeText(value),
+  );
+
 const getGreetingResponse = () => {
   lastGreetingIndex = (lastGreetingIndex + 1) % greetingResponses.length;
   return greetingResponses[lastGreetingIndex];
 };
+
+const STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "are",
+  "was",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "who",
+  "whom",
+  "whose",
+  "why",
+  "how",
+  "can",
+  "could",
+  "does",
+  "did",
+  "will",
+  "would",
+  "should",
+  "have",
+  "has",
+  "had",
+  "this",
+  "that",
+  "these",
+  "those",
+  "with",
+  "from",
+  "into",
+  "about",
+  "your",
+  "you",
+  "our",
+  "not",
+  "but",
+  "tell",
+  "give",
+  "please",
+]);
 
 const deduplicateDocs = (docs = []) => {
   const uniqueDocs = [];
@@ -172,8 +221,14 @@ const getRelevantFacts = (question, docs) => {
       normalizedQuestion,
     );
   const questionWords = new Set(
-    normalizedQuestion.split(/\W+/).filter((word) => word.length > 2),
+    normalizedQuestion
+      .split(/\W+/)
+      .filter((word) => word.length > 2 && !STOP_WORDS.has(word)),
   );
+
+  if (questionWords.size === 0) {
+    return [];
+  }
 
   const sentenceMatches = [];
 
@@ -189,7 +244,9 @@ const getRelevantFacts = (question, docs) => {
         return total + (lowered.includes(word) ? 1 : 0);
       }, 0);
 
-      sentenceMatches.push({ sentence: normalizedSentence, score });
+      if (score > 0) {
+        sentenceMatches.push({ sentence: normalizedSentence, score });
+      }
     }
   }
 
@@ -207,18 +264,9 @@ const getRelevantFacts = (question, docs) => {
       );
     });
 
-  const selectedFacts = ranked
+  return ranked
     .slice(0, isProgramQuestion ? 8 : 3)
     .map((entry) => entry.sentence);
-
-  if (selectedFacts.length > 0) {
-    return selectedFacts;
-  }
-
-  return docs
-    .map((doc) => normalizeText(doc.pageContent))
-    .filter(Boolean)
-    .slice(0, 2);
 };
 
 export const buildGroundedAnswer = (question, docs = []) => {
@@ -230,16 +278,83 @@ export const buildGroundedAnswer = (question, docs = []) => {
 
   const facts = getRelevantFacts(question, uniqueDocs);
 
+  if (!facts.length) {
+    return "I couldn’t find any relevant information in the knowledge base for that question.";
+  }
+
   return `Based on the college information, ${facts.join(" ")}`;
 };
 
 const isIncompleteAnswer = (answer) =>
-  answer.length < 120 ||
-  /(?:programs?|courses?|degrees?):\s*[*-]?\s*$/i.test(answer);
+  !answer ||
+  /(?:programs?|courses?|degrees?|include|includes|such as|following):\s*[*-]?\s*$/i.test(
+    answer,
+  ) ||
+  (answer.length < 40 && !/[.!?]$/.test(answer));
+
+export const getModelCandidates = (
+  primaryModel = process.env.GEMINI_MODEL,
+  fallbackModel = process.env.GEMINI_FALLBACK_MODEL,
+) => [
+  ...new Set(
+    [
+      primaryModel,
+      fallbackModel,
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+    ]
+      .map((model) => (typeof model === "string" ? model.trim() : ""))
+      .filter(Boolean),
+  ),
+];
+
+const extractResponseText = (response) => {
+  if (typeof response?.content === "string") {
+    return response.content;
+  }
+  if (Array.isArray(response?.content)) {
+    return response.content
+      .map((part) => (typeof part === "string" ? part : (part?.text ?? "")))
+      .join("");
+  }
+  return String(response ?? "");
+};
+
+const generateWithModelFallback = async (prompt) => {
+  const candidates = getModelCandidates();
+
+  for (const modelName of candidates) {
+    try {
+      const model = new ChatGoogleGenerativeAI({
+        apiKey: process.env.GOOGLE_API_KEY,
+        model: modelName,
+        temperature: 0.2,
+        maxOutputTokens: 768,
+      });
+
+      const response = await model.invoke([new HumanMessage(prompt)]);
+      const finalAnswer = normalizeText(extractResponseText(response));
+      if (finalAnswer && !isIncompleteAnswer(finalAnswer)) {
+        return finalAnswer;
+      }
+    } catch (error) {
+      console.warn(
+        `Gemini model "${modelName}" failed, trying next fallback:`,
+        error.message || error,
+      );
+    }
+  }
+
+  return null;
+};
 
 export const answerQuestion = async (question) => {
   if (isGreeting(question)) {
     return getGreetingResponse();
+  }
+
+  if (isAcknowledgment(question)) {
+    return "You're welcome! Let me know if you have any other questions about EduReach College.";
   }
 
   const vectorStore = await getVectorStore();
@@ -256,43 +371,13 @@ export const answerQuestion = async (question) => {
     return groundedFallback;
   }
 
-  try {
-    const model = new ChatGoogleGenerativeAI({
-      apiKey: process.env.GOOGLE_API_KEY,
-      model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
-      temperature: 0.2,
-      maxOutputTokens: 512,
-    });
+  const context = uniqueDocs
+    .map((doc) => normalizeText(doc.pageContent))
+    .filter(Boolean)
+    .join("\n\n");
 
-    const context = uniqueDocs
-      .map((doc) => normalizeText(doc.pageContent))
-      .filter(Boolean)
-      .join("\n\n");
+  const prompt = `You are EduReach's college assistant. Answer the user's question using ONLY the context below. If the answer is not in the context, reply politely that you only have information about EduReach College and cannot find that in the college knowledge base. Keep the answer clear, concise, and avoid repeating the same fact.\n\nQuestion: ${question}\n\nContext:\n${context}`;
 
-    const prompt = `You are EduReach's college assistant. Use only the context below to answer the user's question. If the answer is not in the context, say that the information is not available. Keep the answer concise and avoid repeating the same fact.\n\nQuestion: ${question}\n\nContext:\n${context}`;
-
-    const response = await model.invoke([new HumanMessage(prompt)]);
-    const rawAnswer =
-      typeof response?.content === "string"
-        ? response.content
-        : Array.isArray(response?.content)
-          ? response.content
-              .map((part) =>
-                typeof part === "string" ? part : (part?.text ?? ""),
-              )
-              .join("")
-          : String(response ?? "");
-
-    const finalAnswer = normalizeText(rawAnswer);
-    if (finalAnswer && !isIncompleteAnswer(finalAnswer)) {
-      return finalAnswer;
-    }
-  } catch (error) {
-    console.warn(
-      "Gemini answer generation failed, falling back to grounded summary.",
-      error.message || error,
-    );
-  }
-
-  return groundedFallback;
+  const generatedAnswer = await generateWithModelFallback(prompt);
+  return generatedAnswer || groundedFallback;
 };

@@ -31,6 +31,14 @@ app.use(
 );
 app.use(express.json({ limit: "10mb" }));
 
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "ok",
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.use("/api/chat", chatRoutes);
 
 app.use((req, res) => {
